@@ -21,6 +21,12 @@
 #include <algorithm>
 #include <memory>
 
+#include <atomic>
+//for timestamps
+
+#include <sys/select.h>
+// to add timeout to select() call in main so accept checks the running var val 
+
 #include "nlohmann/json.hpp"
 
 using json = nlohmann::json;
@@ -154,6 +160,7 @@ bool parse_config(const std::string& config_file) {
 // Request parsing
 
 struct Request {
+    long long request_id = 0;
     int client_fd;
     std::string op;           // "GET", "PUT", "HEALTH"
     std::string filename;
@@ -209,6 +216,41 @@ public:
 SchedQueue g_queue;
 
 
+std::atomic<long long> g_request_id_counter{0};
+
+struct CompletedRequest {
+    long long request_id;
+    std::string op, filename;
+    long long bytes;
+    int rounds;
+    long long forfeited_bytes;
+    int64_t arrival_ns, start_ns, finish_ns;
+};
+
+class MetricsLog {
+    std::vector<CompletedRequest> records;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+public:
+    void add(const CompletedRequest& r) {
+        pthread_mutex_lock(&lock);
+        records.push_back(r);
+        pthread_mutex_unlock(&lock);
+    }
+    void write_csv(const std::string& path) {
+        std::ofstream f(path);
+        f << "request_id,op,filename,bytes,rounds,forfeited_bytes,arrival_ns,start_ns,finish_ns\n";
+        for (auto& r : records) {
+            f << r.request_id << "," << r.op << "," << r.filename << "," << r.bytes << ","
+              << r.rounds << "," << r.forfeited_bytes << "," << r.arrival_ns << ","
+              << r.start_ns << "," << r.finish_ns << "\n";
+        }
+        std::cout << "Wrote " << records.size() << " records to " << path << std::endl;
+    }
+};
+MetricsLog g_metrics;
+
+
+
 // Parse the header line: "GET filename", "PUT filename bytes", "HEALTH"
 Request parse_header(const std::string& header_line) {
     Request req;
@@ -248,84 +290,7 @@ bool validate_filename(const std::string& filename) {
     return true;
 }
 
-// Request handling
 
-// void handle_get(int client_fd, const std::string& filename) {
-//     // Open and read file
-//     std::string filepath = g_config.file_dir + "/" + filename;
-    
-//     std::ifstream file(filepath, std::ios::binary);
-//     if (!file.is_open()) {
-//         std::string err_msg = "ERR file not found\n";
-//         send_all(client_fd, err_msg.c_str(), err_msg.length());
-//         return;
-//     }
-    
-//     // Get file size
-//     file.seekg(0, std::ios::end);
-//     int file_size = file.tellg();
-//     file.seekg(0, std::ios::beg);
-    
-//     // Send OK with file size
-//     std::string response = "OK " + std::to_string(file_size) + "\n";
-//     if (!send_all(client_fd, response.c_str(), response.length())) {
-//         return;
-//     }
-    
-//     // Send file contents in chunks
-//     const int CHUNK_SIZE = 4096;
-//     // 4KB
-//     char buffer[CHUNK_SIZE];
-//     while (file.good()) {
-//         file.read(buffer, CHUNK_SIZE);
-//         int bytes_read = file.gcount();
-//         if (bytes_read > 0) {
-//             if (!send_all(client_fd, buffer, bytes_read)) {
-//                 return;
-//             }
-//         }
-//     }
-    
-//     std::cout << "[GET] " << filename << " (size: " << file_size << " bytes)" << std::endl;
-// }
-
-// void handle_put(int client_fd, const std::string& filename, int bytes) {
-//     // Send OK to indicate readiness
-//     std::string response = "OK 0\n";
-//     if (!send_all(client_fd, response.c_str(), response.length())) {
-//         return;
-//     }
-    
-//     // Receive file contents
-//     std::string filepath = g_config.file_dir + "/" + filename;
-//     std::ofstream file(filepath, std::ios::binary);
-//     if (!file.is_open()) {
-//         std::cerr << "Error: cannot write to " << filepath << std::endl;
-//         return;
-//     }
-    
-//     int total_received = 0;
-//     const int CHUNK_SIZE = 4096;
-//     char buffer[CHUNK_SIZE];
-    
-//     while (total_received < bytes) {
-//         int to_read = std::min(CHUNK_SIZE, bytes - total_received);
-//         if (!recv_n(client_fd, buffer, to_read)) {
-//             std::cerr << "Error: recv failed during PUT" << std::endl;
-//             return;
-//         }
-//         file.write(buffer, to_read);
-//         total_received += to_read;
-//     }
-    
-//     file.close();
-    
-//     // Send final OK
-//     response = "OK 0\n";
-//     send_all(client_fd, response.c_str(), response.length());
-    
-//     std::cout << "[PUT] " << filename << " (size: " << bytes << " bytes)" << std::endl;
-// }
 
 std::shared_ptr<std::vector<std::string>> split_lines(const std::string& filepath) {
     auto lines = std::make_shared<std::vector<std::string>>();
@@ -461,6 +426,8 @@ void acceptor_handle(int client_fd) {
         // byte count checking needed for sjf 
     }
 
+    req.request_id = g_request_id_counter++;
+
     g_queue.push(req);  // admitted to scheduler queue
 }
 
@@ -476,8 +443,24 @@ void* worker_thread(void* arg) {
         bool finished = (req.op == "GET") ? handle_get_round(req, g_config.quantum, unlimited) : handle_put_round(req, g_config.quantum, unlimited);
 
         if (finished) {
+            int64_t finish_ns = get_time_ns();
+            // finish time for csv
+
             close(req.client_fd);
-            // need to log finish_time, rounds, forfeited_bytes to CSV
+
+            CompletedRequest rec;
+            rec.request_id = req.request_id;
+            rec.op = req.op;
+            rec.filename = req.filename;
+            rec.bytes = req.bytes;
+            rec.rounds = req.rounds;
+            rec.forfeited_bytes = req.forfeited_bytes;
+            rec.arrival_ns = req.arrival_time;
+            rec.start_ns = req.start_time;
+            rec.finish_ns = finish_ns;
+
+            g_metrics.add(rec);
+            // metrics saved to be print to csv later
         } else {
             g_queue.push(req); 
             //requeue at tail with preserved state 
@@ -489,55 +472,6 @@ void* worker_thread(void* arg) {
     }
     return nullptr;
 }
-
-// void handle_client(int client_fd) {
-//     // Set receive timeout to 5 seconds
-//     struct timeval tv;
-//     tv.tv_sec = 5;
-//     tv.tv_usec = 0;
-//     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    
-//     // Receive header line (until newline)
-//     std::string header_line;
-//     if (!recv_until_newline(client_fd, header_line)) {
-//         std::cerr << "Error: failed to receive header" << std::endl;
-//         close(client_fd);
-//         return;
-//     }
-    
-//     std::cout << "Received: " << header_line << std::endl;
-    
-//     // Parse header
-//     Request req = parse_header(header_line);
-    
-//     // Handle request
-//     if (req.op == "INVALID") {
-//         std::string err_msg = "ERR malformed request\n";
-//         send_all(client_fd, err_msg.c_str(), err_msg.length());
-//     }
-//     else if (req.op == "GET") {
-//         if (!validate_filename(req.filename)) {
-//             std::string err_msg = "ERR invalid filename\n";
-//             send_all(client_fd, err_msg.c_str(), err_msg.length());
-//         } else {
-//             handle_get(client_fd, req.filename);
-//         }
-//     }
-//     else if (req.op == "PUT") {
-//         if (!validate_filename(req.filename)) {
-//             std::string err_msg = "ERR invalid filename\n";
-//             send_all(client_fd, err_msg.c_str(), err_msg.length());
-//         } else {
-//             handle_put(client_fd, req.filename, req.bytes);
-//         }
-//     }
-//     else if (req.op == "HEALTH") {
-//         handle_health(client_fd);
-//     }
-    
-//     close(client_fd);
-// }
-
 
 
 // Server main loop
@@ -658,6 +592,19 @@ int main(int argc, char* argv[]) {
 
     // Main loop accept connections and handle requests
     while (running) {
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(listener, &readfds);
+
+        struct timeval tv{0, 500000}; // 500ms poll interval
+        int rv = select(listener + 1, &readfds, NULL, NULL, &tv);
+
+        if (rv < 0) {
+            if (running) perror("select");
+            break;
+        }
+        if (rv == 0) continue; // timeout, loop back and re-check `running`
+
         struct sockaddr_in client_addr = {};
         socklen_t addr_len = sizeof(client_addr);
         
@@ -692,6 +639,9 @@ int main(int argc, char* argv[]) {
 
     for( auto &t: workers )
         pthread_join(t,NULL);
+
+    g_metrics.write_csv(g_config.metrics_out);
+    // printing metrics for arrival, start, finish times among other request data 
 
     std::cout << "Server stopped" << std::endl;
     return 0;

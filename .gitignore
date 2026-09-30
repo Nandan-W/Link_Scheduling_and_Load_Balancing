@@ -4,3 +4,4 @@ server.o
 server
 client
 test_basic.sh
+metrics.csv
