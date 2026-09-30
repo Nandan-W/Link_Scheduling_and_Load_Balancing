@@ -18,9 +18,7 @@
 
 using json = nlohmann::json;
 
-// ============================================================================
 // Configuration
-// ============================================================================
 
 struct Config {
     std::string ip;
@@ -29,9 +27,7 @@ struct Config {
 
 Config g_config;
 
-// ============================================================================
 // Utility functions
-// ============================================================================
 
 bool send_all(int fd, const char* buf, int n) {
     int total = 0;
@@ -105,9 +101,7 @@ bool parse_config(const std::string& config_file) {
     }
 }
 
-// ============================================================================
 // Connect to server
-// ============================================================================
 
 int connect_to_server() {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -134,9 +128,7 @@ int connect_to_server() {
     return sock;
 }
 
-// ============================================================================
 // Client operations
-// ============================================================================
 
 void cmd_put(const std::string& local_path) {
     std::cout << "PUT " << local_path << std::endl;

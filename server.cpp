@@ -17,6 +17,10 @@
 #include <queue>
 #include <pthread.h>
 
+#include <deque>
+#include <algorithm>
+#include <memory>
+
 #include "nlohmann/json.hpp"
 
 using json = nlohmann::json;
@@ -153,29 +157,44 @@ struct Request {
     int client_fd;
     std::string op;           // "GET", "PUT", "HEALTH"
     std::string filename;
-    int bytes;
-    int64_t arrival_time;
+    long long bytes = 0;           // GET: file size (fetched before enqueue). PUT: declared count.
+    int64_t arrival_time = 0, start_time = 0;
+    long long offset = 0;          
+    // bytes transferred so far
+
+    long long deficit = 0;         
+    int rounds = 0;
+
+    long long forfeited_bytes = 0;
+    size_t line_idx = 0;  
     
-    Request() : client_fd(-1), op(""), filename(""), bytes(0), arrival_time(0) {}
+    std::shared_ptr<std::vector<std::string>> get_lines; 
+    Request() : client_fd(-1) {}
 };
 
 
 class SchedQueue {
-    std::queue<Request> q;
+    std::deque<Request> q;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 public:
     void push(Request r) {
         pthread_mutex_lock(&lock);
-        q.push(r);
+        q.push_back(r);                 // tail — correct for FCFS arrival AND rr/drr requeue (A12)
         pthread_cond_signal(&cv);
         pthread_mutex_unlock(&lock);
     }
-    bool pop(Request& r) {  // returns false on shutdown+empty
+    bool pop(Request& r) {
         pthread_mutex_lock(&lock);
         while (q.empty() && running) pthread_cond_wait(&cv, &lock);
         if (q.empty()) { pthread_mutex_unlock(&lock); return false; }
-        r = q.front(); q.pop();
+        if (g_config.sched_policy == "sjf") {
+            auto it = std::min_element(q.begin(), q.end(),
+                [](const Request&a, const Request&b){ return a.bytes < b.bytes; }); // A11
+            r = *it; q.erase(it);
+        } else {
+            r = q.front(); q.pop_front();
+        }
         pthread_mutex_unlock(&lock);
         return true;
     }
@@ -185,9 +204,8 @@ public:
         pthread_mutex_unlock(&lock);
         return s;
     }
-    void wake_all() { pthread_cond_broadcast(&cv); }  // for shutdown
+    void wake_all() { pthread_cond_broadcast(&cv); }
 };
-
 SchedQueue g_queue;
 
 
@@ -232,81 +250,166 @@ bool validate_filename(const std::string& filename) {
 
 // Request handling
 
-void handle_get(int client_fd, const std::string& filename) {
-    // Open and read file
-    std::string filepath = g_config.file_dir + "/" + filename;
+// void handle_get(int client_fd, const std::string& filename) {
+//     // Open and read file
+//     std::string filepath = g_config.file_dir + "/" + filename;
     
-    std::ifstream file(filepath, std::ios::binary);
-    if (!file.is_open()) {
-        std::string err_msg = "ERR file not found\n";
-        send_all(client_fd, err_msg.c_str(), err_msg.length());
-        return;
+//     std::ifstream file(filepath, std::ios::binary);
+//     if (!file.is_open()) {
+//         std::string err_msg = "ERR file not found\n";
+//         send_all(client_fd, err_msg.c_str(), err_msg.length());
+//         return;
+//     }
+    
+//     // Get file size
+//     file.seekg(0, std::ios::end);
+//     int file_size = file.tellg();
+//     file.seekg(0, std::ios::beg);
+    
+//     // Send OK with file size
+//     std::string response = "OK " + std::to_string(file_size) + "\n";
+//     if (!send_all(client_fd, response.c_str(), response.length())) {
+//         return;
+//     }
+    
+//     // Send file contents in chunks
+//     const int CHUNK_SIZE = 4096;
+//     // 4KB
+//     char buffer[CHUNK_SIZE];
+//     while (file.good()) {
+//         file.read(buffer, CHUNK_SIZE);
+//         int bytes_read = file.gcount();
+//         if (bytes_read > 0) {
+//             if (!send_all(client_fd, buffer, bytes_read)) {
+//                 return;
+//             }
+//         }
+//     }
+    
+//     std::cout << "[GET] " << filename << " (size: " << file_size << " bytes)" << std::endl;
+// }
+
+// void handle_put(int client_fd, const std::string& filename, int bytes) {
+//     // Send OK to indicate readiness
+//     std::string response = "OK 0\n";
+//     if (!send_all(client_fd, response.c_str(), response.length())) {
+//         return;
+//     }
+    
+//     // Receive file contents
+//     std::string filepath = g_config.file_dir + "/" + filename;
+//     std::ofstream file(filepath, std::ios::binary);
+//     if (!file.is_open()) {
+//         std::cerr << "Error: cannot write to " << filepath << std::endl;
+//         return;
+//     }
+    
+//     int total_received = 0;
+//     const int CHUNK_SIZE = 4096;
+//     char buffer[CHUNK_SIZE];
+    
+//     while (total_received < bytes) {
+//         int to_read = std::min(CHUNK_SIZE, bytes - total_received);
+//         if (!recv_n(client_fd, buffer, to_read)) {
+//             std::cerr << "Error: recv failed during PUT" << std::endl;
+//             return;
+//         }
+//         file.write(buffer, to_read);
+//         total_received += to_read;
+//     }
+    
+//     file.close();
+    
+//     // Send final OK
+//     response = "OK 0\n";
+//     send_all(client_fd, response.c_str(), response.length());
+    
+//     std::cout << "[PUT] " << filename << " (size: " << bytes << " bytes)" << std::endl;
+// }
+
+std::shared_ptr<std::vector<std::string>> split_lines(const std::string& filepath) {
+    auto lines = std::make_shared<std::vector<std::string>>();
+    std::ifstream f(filepath, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t nl = content.find('\n', pos);
+        if (nl == std::string::npos) { lines->push_back(content.substr(pos)); pos = content.size(); }
+        else { lines->push_back(content.substr(pos, nl - pos + 1)); pos = nl + 1; }
     }
-    
-    // Get file size
-    file.seekg(0, std::ios::end);
-    int file_size = file.tellg();
-    file.seekg(0, std::ios::beg);
-    
-    // Send OK with file size
-    std::string response = "OK " + std::to_string(file_size) + "\n";
-    if (!send_all(client_fd, response.c_str(), response.length())) {
-        return;
-    }
-    
-    // Send file contents in chunks
-    const int CHUNK_SIZE = 4096;
-    // 4KB
-    char buffer[CHUNK_SIZE];
-    while (file.good()) {
-        file.read(buffer, CHUNK_SIZE);
-        int bytes_read = file.gcount();
-        if (bytes_read > 0) {
-            if (!send_all(client_fd, buffer, bytes_read)) {
-                return;
-            }
-        }
-    }
-    
-    std::cout << "[GET] " << filename << " (size: " << file_size << " bytes)" << std::endl;
+    return lines;
 }
 
-void handle_put(int client_fd, const std::string& filename, int bytes) {
-    // Send OK to indicate readiness
-    std::string response = "OK 0\n";
-    if (!send_all(client_fd, response.c_str(), response.length())) {
-        return;
+// Returns true if request finished this call
+bool handle_get_round(Request& req, long long Q, bool unlimited) {
+    if (req.rounds == 0) {
+        req.get_lines = split_lines(g_config.file_dir + "/" + req.filename);
+        std::string header = "OK " + std::to_string(req.bytes) + "\n";
+        send_all(req.client_fd, header.c_str(), header.size());
     }
-    
-    // Receive file contents
-    std::string filepath = g_config.file_dir + "/" + filename;
-    std::ofstream file(filepath, std::ios::binary);
-    if (!file.is_open()) {
-        std::cerr << "Error: cannot write to " << filepath << std::endl;
-        return;
-    }
-    
-    int total_received = 0;
-    const int CHUNK_SIZE = 4096;
-    char buffer[CHUNK_SIZE];
-    
-    while (total_received < bytes) {
-        int to_read = std::min(CHUNK_SIZE, bytes - total_received);
-        if (!recv_n(client_fd, buffer, to_read)) {
-            std::cerr << "Error: recv failed during PUT" << std::endl;
-            return;
+
+    long long allowance = unlimited ? -1 : (req.deficit + Q);
+    long long used = 0;
+
+    while (req.line_idx < req.get_lines->size()) {
+        const std::string& line = (*req.get_lines)[req.line_idx];
+        long long len = line.size();
+
+        if (!unlimited && used + len > allowance) {
+            if (used == 0 && g_config.sched_policy == "rr") {   // A14: oversized line, rr only
+                send_all(req.client_fd, line.c_str(), len);
+                req.line_idx++; req.offset += len; used += len;
+            }
+            break; // drr: wait for deficit to grow (A16); rr: stop, forfeit rest
         }
-        file.write(buffer, to_read);
-        total_received += to_read;
+        send_all(req.client_fd, line.c_str(), len);
+        req.line_idx++; req.offset += len; used += len;
+        if (!unlimited && used >= allowance) break;
     }
-    
-    file.close();
-    
-    // Send final OK
-    response = "OK 0\n";
-    send_all(client_fd, response.c_str(), response.length());
-    
-    std::cout << "[PUT] " << filename << " (size: " << bytes << " bytes)" << std::endl;
+
+    req.rounds++;
+    if (!unlimited) {
+        if (g_config.sched_policy == "rr") {
+            req.forfeited_bytes += std::max(0LL, allowance - used);  // A13
+            req.deficit = 0;
+        } else if (g_config.sched_policy == "drr") {
+            req.deficit = allowance - used;                          // A15
+        }
+    }
+
+    bool finished = (req.line_idx >= req.get_lines->size());
+    if (finished) req.deficit = 0;  // A15: discard on exit
+    return finished;
+}
+
+bool handle_put_round(Request& req, long long Q, bool unlimited) {
+    if (req.rounds == 0) {
+        std::string resp = "OK 0\n";
+        send_all(req.client_fd, resp.c_str(), resp.size());
+        std::ofstream init(g_config.file_dir + "/" + req.filename, std::ios::binary | std::ios::trunc);
+    }
+
+    long long remaining = req.bytes - req.offset;
+    long long allowance = unlimited ? remaining : (req.deficit + Q);  // A13: PUT exact, no rounding
+    long long to_read = unlimited ? remaining : std::min(allowance, remaining);
+
+    std::fstream file(g_config.file_dir + "/" + req.filename, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekp(req.offset);
+
+    char buf[4096]; long long got = 0;
+    while (got < to_read) {
+        long long chunk = std::min((long long)sizeof(buf), to_read - got);
+        if (!recv_n(req.client_fd, buf, chunk)) return true; // error -> abandon
+        file.write(buf, chunk);
+        got += chunk;
+    }
+    req.offset += got;
+    req.rounds++;
+    if (!unlimited && g_config.sched_policy == "drr") req.deficit = allowance - got; // A9: no forfeiture on PUT
+
+    bool finished = (req.offset >= req.bytes);
+    if (finished) { std::string r = "OK 0\n"; send_all(req.client_fd, r.c_str(), r.size()); }
+    return finished;
 }
 
 void handle_health(int client_fd, int queue_depth) {
@@ -345,6 +448,19 @@ void acceptor_handle(int client_fd) {
         close(client_fd);
         return;
     }
+
+    if( req.op == "GET"){
+        std::ifstream f(g_config.file_dir + "/" + req.filename, std::ios::binary | std::ios::ate);
+        if( !f.is_open()){
+            std::string e = "ERR file not found\n";
+            send_all(client_fd, e.c_str(), e.size());
+            close(client_fd);
+            return;
+        }
+        req.bytes = f.tellg();
+        // byte count checking needed for sjf 
+    }
+
     g_queue.push(req);  // admitted to scheduler queue
 }
 
@@ -353,9 +469,23 @@ void* worker_thread(void* arg) {
     (void)arg;
     Request req;
     while (g_queue.pop(req)) {
-        if (req.op == "GET") handle_get(req.client_fd, req.filename);
-        else if (req.op == "PUT") handle_put(req.client_fd, req.filename, req.bytes);
-        close(req.client_fd);
+        if (req.rounds == 0) 
+            req.start_time = get_time_ns();
+    
+        bool unlimited = (g_config.sched_policy == "fcfs" || g_config.sched_policy == "sjf");
+        bool finished = (req.op == "GET") ? handle_get_round(req, g_config.quantum, unlimited) : handle_put_round(req, g_config.quantum, unlimited);
+
+        if (finished) {
+            close(req.client_fd);
+            // need to log finish_time, rounds, forfeited_bytes to CSV
+        } else {
+            g_queue.push(req); 
+            //requeue at tail with preserved state 
+        }
+
+        // if (req.op == "GET") handle_get(req.client_fd, req.filename);
+        // else if (req.op == "PUT") handle_put(req.client_fd, req.filename, req.bytes);
+        // close(req.client_fd);
     }
     return nullptr;
 }
