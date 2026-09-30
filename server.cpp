@@ -27,6 +27,9 @@
 #include <sys/select.h>
 // to add timeout to select() call in main so accept checks the running var val 
 
+#include <cerrno>
+// for robust graceful shutdown
+
 #include "nlohmann/json.hpp"
 
 using json = nlohmann::json;
@@ -236,6 +239,7 @@ public:
         records.push_back(r);
         pthread_mutex_unlock(&lock);
     }
+
     void write_csv(const std::string& path) {
         std::ofstream f(path);
         f << "request_id,op,filename,bytes,rounds,forfeited_bytes,arrival_ns,start_ns,finish_ns\n";
@@ -245,6 +249,22 @@ public:
               << r.start_ns << "," << r.finish_ns << "\n";
         }
         std::cout << "Wrote " << records.size() << " records to " << path << std::endl;
+    }
+
+    void print_summary() {
+        pthread_mutex_lock(&lock);
+        long long total_bytes = 0; 
+        int gets = 0, puts = 0;
+        for (auto& r : records) {
+            total_bytes += r.bytes;
+            if (r.op == "GET") 
+                gets++; 
+            else if (r.op == "PUT") 
+                puts++;
+        }
+        int n = records.size();
+        pthread_mutex_unlock(&lock);
+        std::cout << "=== Summary ===\n"<< "Completed: " << n << " (GET: " << gets << ", PUT: " << puts << ")\n"<< "Total bytes: " << total_bytes << std::endl;
     }
 };
 MetricsLog g_metrics;
@@ -600,7 +620,9 @@ int main(int argc, char* argv[]) {
         int rv = select(listener + 1, &readfds, NULL, NULL, &tv);
 
         if (rv < 0) {
-            if (running) perror("select");
+            if( errno == EINTR)
+                continue;
+            perror("select");
             break;
         }
         if (rv == 0) continue; // timeout, loop back and re-check `running`
@@ -639,6 +661,8 @@ int main(int argc, char* argv[]) {
 
     for( auto &t: workers )
         pthread_join(t,NULL);
+
+    g_metrics.print_summary();
 
     g_metrics.write_csv(g_config.metrics_out);
     // printing metrics for arrival, start, finish times among other request data 
