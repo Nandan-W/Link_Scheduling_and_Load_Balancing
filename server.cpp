@@ -14,6 +14,9 @@
 #include <csignal>
 #include <chrono>
 
+#include <queue>
+#include <pthread.h>
+
 #include "nlohmann/json.hpp"
 
 using json = nlohmann::json;
@@ -306,63 +309,104 @@ void handle_put(int client_fd, const std::string& filename, int bytes) {
     std::cout << "[PUT] " << filename << " (size: " << bytes << " bytes)" << std::endl;
 }
 
-void handle_health(int client_fd) {
+void handle_health(int client_fd, int queue_depth) {
 
-
-    int queue_depth = 0;
     std::string response = "OK " + std::to_string(queue_depth) + "\n";
     send_all(client_fd, response.c_str(), response.length());
     
     std::cout << "[HEALTH] queue_depth=" << queue_depth << std::endl;
 }
 
-void handle_client(int client_fd) {
-    // Set receive timeout to 5 seconds
-    struct timeval tv;
-    tv.tv_sec = 5;
-    tv.tv_usec = 0;
+
+// ACCEPTOR SIDE: parse header only, enqueue, or answer HEALTH directly
+void acceptor_handle(int client_fd) {
+    struct timeval tv{5,0};
     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    
-    // Receive header line (until newline)
+
     std::string header_line;
     if (!recv_until_newline(client_fd, header_line)) {
-        std::cerr << "Error: failed to receive header" << std::endl;
         close(client_fd);
         return;
     }
-    
-    std::cout << "Received: " << header_line << std::endl;
-    
-    // Parse header
+
     Request req = parse_header(header_line);
-    
-    // Handle request
-    if (req.op == "INVALID") {
-        std::string err_msg = "ERR malformed request\n";
-        send_all(client_fd, err_msg.c_str(), err_msg.length());
+    req.client_fd = client_fd;
+    req.arrival_time = get_time_ns();
+
+    if (req.op == "HEALTH") {
+        handle_health(client_fd, g_queue.size());  // answered immediately, no queue
+        close(client_fd);
+        return;
     }
-    else if (req.op == "GET") {
-        if (!validate_filename(req.filename)) {
-            std::string err_msg = "ERR invalid filename\n";
-            send_all(client_fd, err_msg.c_str(), err_msg.length());
-        } else {
-            handle_get(client_fd, req.filename);
-        }
+    if (req.op == "INVALID" ||
+        ((req.op=="GET"||req.op=="PUT") && !validate_filename(req.filename))) {
+        std::string e = "ERR invalid request\n";
+        send_all(client_fd, e.c_str(), e.length());
+        close(client_fd);
+        return;
     }
-    else if (req.op == "PUT") {
-        if (!validate_filename(req.filename)) {
-            std::string err_msg = "ERR invalid filename\n";
-            send_all(client_fd, err_msg.c_str(), err_msg.length());
-        } else {
-            handle_put(client_fd, req.filename, req.bytes);
-        }
-    }
-    else if (req.op == "HEALTH") {
-        handle_health(client_fd);
-    }
-    
-    close(client_fd);
+    g_queue.push(req);  // admitted to scheduler queue
 }
+
+// WORKER SIDE: dequeue, serve, close
+void* worker_thread(void* arg) {
+    (void)arg;
+    Request req;
+    while (g_queue.pop(req)) {
+        if (req.op == "GET") handle_get(req.client_fd, req.filename);
+        else if (req.op == "PUT") handle_put(req.client_fd, req.filename, req.bytes);
+        close(req.client_fd);
+    }
+    return nullptr;
+}
+
+// void handle_client(int client_fd) {
+//     // Set receive timeout to 5 seconds
+//     struct timeval tv;
+//     tv.tv_sec = 5;
+//     tv.tv_usec = 0;
+//     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    
+//     // Receive header line (until newline)
+//     std::string header_line;
+//     if (!recv_until_newline(client_fd, header_line)) {
+//         std::cerr << "Error: failed to receive header" << std::endl;
+//         close(client_fd);
+//         return;
+//     }
+    
+//     std::cout << "Received: " << header_line << std::endl;
+    
+//     // Parse header
+//     Request req = parse_header(header_line);
+    
+//     // Handle request
+//     if (req.op == "INVALID") {
+//         std::string err_msg = "ERR malformed request\n";
+//         send_all(client_fd, err_msg.c_str(), err_msg.length());
+//     }
+//     else if (req.op == "GET") {
+//         if (!validate_filename(req.filename)) {
+//             std::string err_msg = "ERR invalid filename\n";
+//             send_all(client_fd, err_msg.c_str(), err_msg.length());
+//         } else {
+//             handle_get(client_fd, req.filename);
+//         }
+//     }
+//     else if (req.op == "PUT") {
+//         if (!validate_filename(req.filename)) {
+//             std::string err_msg = "ERR invalid filename\n";
+//             send_all(client_fd, err_msg.c_str(), err_msg.length());
+//         } else {
+//             handle_put(client_fd, req.filename, req.bytes);
+//         }
+//     }
+//     else if (req.op == "HEALTH") {
+//         handle_health(client_fd);
+//     }
+    
+//     close(client_fd);
+// }
 
 
 
@@ -475,6 +519,10 @@ int main(int argc, char* argv[]) {
     std::cout << "Listening on " << g_config.ip << ":" << g_config.port << std::endl;
     std::cout << "Press Ctrl+C to stop" << std::endl;
     std::cout << std::endl;
+
+    // worker threads
+    std::vector<pthread_t> workers(g_config.server_threads);
+    for (auto& t : workers) pthread_create(&t, NULL, worker_thread, NULL);
     
 
 
@@ -493,22 +541,28 @@ int main(int argc, char* argv[]) {
             break;
         }
         
-        
+        acceptor_handle(client_fd);
 
-        // Get client IP
-        char client_ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
-        int client_port = ntohs(client_addr.sin_port);
+        // // Get client IP
+        // char client_ip[INET_ADDRSTRLEN];
+        // inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
+        // int client_port = ntohs(client_addr.sin_port);
         
-        std::cout << "=== New connection from " << client_ip << ":" << client_port << " ===" << std::endl;
+        // std::cout << "=== New connection from " << client_ip << ":" << client_port << " ===" << std::endl;
         
-        // Handle this client (single-threaded for now)
-        handle_client(client_fd);
+        // // Handle this client (single-threaded for now)
+        // handle_client(client_fd);
         
-        std::cout << std::endl;
+        // std::cout << std::endl;
     }
     
     close(listener);
+    g_queue.wake_all();
+    // unblock workers waiting on empty queue
+
+    for( auto &t: workers )
+        pthread_join(t,NULL);
+
     std::cout << "Server stopped" << std::endl;
     return 0;
 }
