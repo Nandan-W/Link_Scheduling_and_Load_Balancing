@@ -14,6 +14,10 @@
 #include <cstdlib>
 #include <ctime>
 
+#include <atomic>
+#include <pthread.h>
+// for concurrrency
+
 #include "nlohmann/json.hpp"
 
 using json = nlohmann::json;
@@ -23,6 +27,7 @@ using json = nlohmann::json;
 struct Config {
     std::string ip;
     int port;
+    int client_threads = 1
 };
 
 Config g_config;
@@ -90,7 +95,9 @@ bool parse_config(const std::string& config_file) {
             std::cerr << "error: missing server.ip or server.port" << std::endl;
             return false;
         }
-        
+        if (server.contains("client_threads"))
+            g_config.client_threads = server["client_threads"].get<int>();
+
         g_config.ip = server["ip"].get<std::string>();
         g_config.port = server["port"].get<int>();
         
@@ -305,30 +312,71 @@ void cmd_health() {
     close(sock);
 }
 
+// void cmd_load(const std::string& workload_dir, int num_requests) {
+//     std::vector<std::string> files;
+//     DIR* dir = opendir(workload_dir.c_str());
+//     if (!dir) { std::cerr << "Error: cannot open " << workload_dir << std::endl; return; }
+//     struct dirent* entry;
+//     while ((entry = readdir(dir)) != NULL) {
+//         if (entry->d_type == DT_REG) files.push_back(entry->d_name);
+//     }
+//     closedir(dir);
+//     if (files.empty()) { std::cerr << "Error: no files" << std::endl; return; }
+
+//     // Seed: PUT every file once (not counted)
+//     for (auto& f : files) cmd_put(workload_dir + "/" + f);
+
+//     // Issue N requests, 50/50 GET/PUT, random file
+//     srand(time(0));
+//     for (int i = 0; i < num_requests; i++) {
+//         std::string f = files[rand() % files.size()];
+//         if (rand() % 2 == 0) cmd_get(f);
+//         else cmd_put(workload_dir + "/" + f);
+//     }
+//     std::cout << "load: " << num_requests << " requests completed" << std::endl;
+// }
+
+std::atomic<int> g_load_counter{0};
+int g_load_total = 0;
+std::vector<std::string>* g_load_files = nullptr;
+std::string g_load_dir;
+
+void* load_worker(void* arg) {
+    unsigned seed = (unsigned)(size_t)pthread_self();
+    while (true) {
+        int i = g_load_counter.fetch_add(1);
+        if (i >= g_load_total) break;
+        std::string f = (*g_load_files)[rand_r(&seed) % g_load_files->size()];
+        if (rand_r(&seed) % 2 == 0) cmd_get(f);
+        else cmd_put(g_load_dir + "/" + f);
+    }
+    return nullptr;
+}
+
 void cmd_load(const std::string& workload_dir, int num_requests) {
     std::vector<std::string> files;
     DIR* dir = opendir(workload_dir.c_str());
     if (!dir) { std::cerr << "Error: cannot open " << workload_dir << std::endl; return; }
     struct dirent* entry;
-    while ((entry = readdir(dir)) != NULL) {
+    while ((entry = readdir(dir)) != NULL)
         if (entry->d_type == DT_REG) files.push_back(entry->d_name);
-    }
     closedir(dir);
     if (files.empty()) { std::cerr << "Error: no files" << std::endl; return; }
 
-    // Seed: PUT every file once (not counted)
-    for (auto& f : files) cmd_put(workload_dir + "/" + f);
+    for (auto& f : files) cmd_put(workload_dir + "/" + f);  // seed (uncounted)
 
-    // Issue N requests, 50/50 GET/PUT, random file
-    srand(time(0));
-    for (int i = 0; i < num_requests; i++) {
-        std::string f = files[rand() % files.size()];
-        if (rand() % 2 == 0) cmd_get(f);
-        else cmd_put(workload_dir + "/" + f);
-    }
-    std::cout << "load: " << num_requests << " requests completed" << std::endl;
+    g_load_files = &files;
+    g_load_dir = workload_dir;
+    g_load_total = num_requests;
+    g_load_counter = 0;
+
+    int n = g_config.client_threads > 0 ? g_config.client_threads : 1;
+    std::vector<pthread_t> threads(n);
+    for (auto& t : threads) pthread_create(&t, NULL, load_worker, NULL);
+    for (auto& t : threads) pthread_join(t, NULL);
+
+    std::cout << "load: " << num_requests << " requests completed (" << n << " threads)" << std::endl;
 }
-
 
 // Main
 void print_usage() {
