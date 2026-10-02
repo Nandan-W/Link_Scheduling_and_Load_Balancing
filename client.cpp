@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <csignal>
 
 #include <cstdlib>
 #include <ctime>
@@ -27,7 +28,7 @@ using json = nlohmann::json;
 struct Config {
     std::string ip;
     int port;
-    int client_threads = 1
+    int client_threads = 1;
 };
 
 Config g_config;
@@ -390,6 +391,8 @@ void print_usage() {
 }
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
+
     std::string config_file = "config.json";
 
     int requests = 0;

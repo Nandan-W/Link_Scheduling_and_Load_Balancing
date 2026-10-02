@@ -498,6 +498,8 @@ void* worker_thread(void* arg) {
 void setup_signal_handlers() {
     signal(SIGINT, [](int) { running = 0; });
     signal(SIGTERM, [](int) { running = 0; });
+    signal(SIGPIPE, SIG_IGN);
+
 }
 
 int main(int argc, char* argv[]) {
@@ -640,19 +642,17 @@ int main(int argc, char* argv[]) {
             break;
         }
         
-        acceptor_handle(client_fd);
+        // acceptor_handle(client_fd);
+        pthread_t acceptor_tid;
+        int* fd_ptr = new int(client_fd);
+        pthread_create(&acceptor_tid, NULL, [](void* arg) -> void* {
+            int fd = *(int*)arg;
+            delete (int*)arg;
+            acceptor_handle(fd);
+            return nullptr;
+        }, fd_ptr);
+        pthread_detach(acceptor_tid);
 
-        // // Get client IP
-        // char client_ip[INET_ADDRSTRLEN];
-        // inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
-        // int client_port = ntohs(client_addr.sin_port);
-        
-        // std::cout << "=== New connection from " << client_ip << ":" << client_port << " ===" << std::endl;
-        
-        // // Handle this client (single-threaded for now)
-        // handle_client(client_fd);
-        
-        // std::cout << std::endl;
     }
     
     close(listener);
