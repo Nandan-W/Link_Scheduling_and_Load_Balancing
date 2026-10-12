@@ -2,47 +2,19 @@ CXX = g++
 CXXFLAGS = -std=c++17 -pthread -Wall -Wextra -O2
 LDFLAGS = -pthread
 
-# Targets
-SERVER = server
-CLIENT = client
+all: server client lb
 
-# Source files
-SERVER_SRC = server.cpp
-CLIENT_SRC = client.cpp
+# One binary per .cpp file
+server: server.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
-# Object files
-SERVER_OBJ = server.o
-CLIENT_OBJ = client.o
+client: client.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
-# Default target
-all: $(SERVER) $(CLIENT)
+lb: lb.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
-# Build server
-$(SERVER): $(SERVER_OBJ)
-	$(CXX) $(LDFLAGS) -o $@ $^
-
-# Build client
-$(CLIENT): $(CLIENT_OBJ)
-	$(CXX) $(LDFLAGS) -o $@ $^
-
-# Compile object files
-$(SERVER_OBJ): $(SERVER_SRC)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
-
-$(CLIENT_OBJ): $(CLIENT_SRC)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
-
-# Clean
 clean:
-	rm -f $(SERVER) $(CLIENT) $(SERVER_OBJ) $(CLIENT_OBJ)
+	rm -f server client lb *.o
 
-# Phony targets
 .PHONY: all clean
-
-# Help
-help:
-	@echo "Targets:"
-	@echo "  make        - Build server and client"
-	@echo "  make server - Build only server"
-	@echo "  make client - Build only client"
-	@echo "  make clean  - Remove binaries and object files"
